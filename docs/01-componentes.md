@@ -8,6 +8,7 @@ Este documento apresenta os principais componentes de hardware utilizados no des
 É a unidade principal de processamento do projeto. Responsável por controlar os periféricos, realizar a conexão Wi-Fi, sincronizar o horário, gerenciar o alarme e estabelecer a comunicação com o broker MQTT.
 
 A placa utilizada possui um display OLED integrado e um botão BOOT, aproveitados na interface e no controle do despertador.
+![ESP32-C3 Super Mini](imagens/esp32-c3 super mini (1).png)
 
 ## 2. Sensores e módulos
 
