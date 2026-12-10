@@ -1,0 +1,639 @@
+/*
+  Despertador Digital com Servidor Web, RTC DS1302 e MQTT - ESP32-C3 Super Mini (OLED 0,42")
+  - Na partida: conecta numa rede COM internet, acerta a hora por NTP e grava no RTC DS1302
+  - Depois: conecta na rede da TV Box (sem internet) para MQTT e pagina Web
+  - Publica variaveis e recebe comandos via MQTT (broker na TV Box)
+  - Temperatura e umidade via DHT11
+  - Alarme com buzzer ativo, configuravel pela pagina Web
+  - Alarme salvo na memoria (continua apos reiniciar)
+
+  Ligacoes:
+    DHT11  : DATA -> GPIO4, VCC -> 3V3, GND -> GND
+    Buzzer : positivo -> GPIO3, negativo -> GND
+    OLED   : interno (SDA = GPIO5, SCL = GPIO6)
+    RTC    : VCC -> 3V3, GND -> GND, CLK -> GPIO0, DAT -> GPIO1, RST -> GPIO10
+
+  Bibliotecas (Gerenciador de Bibliotecas):
+    - U8g2 (olikraus)
+    - DHT sensor library (Adafruit)  + Adafruit Unified Sensor
+    - Rtc (Makuna)
+    - PubSubClient (Nick O'Leary)
+
+  Feito com assistência do Claude.
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <time.h>
+#include <Preferences.h>
+#include <U8g2lib.h>
+#include <Wire.h>
+#include <DHT.h>
+#include <PubSubClient.h>
+#include <ThreeWire.h>
+#include <RtcDS1302.h>
+#include <esp_sntp.h>
+#include <sys/time.h>
+
+// ---------- Configuracoes ----------
+// Rede 1: COM internet. Usada so na partida, para acertar a hora por NTP
+// (ex.: hotspot do celular). Precisa ser 2,4 GHz.
+const char* ssidNet = "###";   // TROQUE
+const char* passNet = "###";  // TROQUE
+
+// Rede 2: rede da TV Box (sem internet). Usada em operacao, com MQTT e pagina Web.
+const char* ssid     = "###";   // TROQUE
+const char* password = "###";   // TROQUE
+
+// Broker MQTT (Mosquitto na TV Box)
+const char* MQTT_BROKER  = "###";   // TROQUE: IP fixo da TV Box
+const int   MQTT_PORTA   = 1883;
+const char* MQTT_ID      = "despertador-esp32c3";
+const char* MQTT_USUARIO = "";              // vazio = sem autenticacao (apenas para testes)
+const char* MQTT_SENHA   = "";
+
+// Servidor NTP (consultado na rede 1, que tem internet)
+const char* ntpServer = "pool.ntp.org";
+const char* TZ_BRASILIA = "<-03>3";   // UTC-3, sem horario de verao
+
+#define PIN_DHT    4
+#define PIN_BUZZER 3
+#define PIN_BOTAO  9   // botao BOOT da placa (LOW quando apertado)
+#define PIN_RTC_CLK 0
+#define PIN_RTC_DAT 1
+#define PIN_RTC_RST 10
+
+const unsigned long ALARM_MAX_MS = 60000;  // toca no maximo 60 s
+
+// ---------- Objetos ----------
+U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 6, 5); // reset, SCL, SDA
+DHT dht(PIN_DHT, DHT11);
+WebServer server(80);
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+unsigned long ultimaPublicacao = 0;
+unsigned long ultimaTentativaMqtt = 0;
+Preferences prefs;
+ThreeWire fioRtc(PIN_RTC_DAT, PIN_RTC_CLK, PIN_RTC_RST);   // IO, SCLK, CE
+RtcDS1302<ThreeWire> Rtc(fioRtc);
+bool fonteNtp = false;   // true depois da 1a sincronizacao NTP desta partida
+
+// ---------- Estado ----------
+float temperatura = NAN;
+float umidade = NAN;
+unsigned long ultimaLeituraDHT = 0;
+
+int alarmeH = 7;
+int alarmeM = 0;
+bool alarmeAtivo = false;
+
+bool tocando = false;
+unsigned long inicioToque = 0;
+int ultimoDisparo = -1;   // evita disparar duas vezes no mesmo minuto
+
+// ---------- Padroes ritmicos do buzzer ----------
+// Cada vetor alterna: tempo LIGADO (ms), tempo DESLIGADO (ms), LIGADO, DESLIGADO...
+// O padrao se repete ate o alarme ser parado.
+const uint16_t PAT_CLASSICO[] = {200, 200};
+const uint16_t PAT_RAPIDO[]   = {80, 80, 80, 80, 80, 80, 80, 600};
+const uint16_t PAT_CRESCENTE[] = {400, 400, 300, 300, 200, 200, 100, 100, 100, 700};
+const uint16_t PAT_SOS[] = {150, 150, 150, 150, 150, 450,
+                            450, 150, 450, 150, 450, 450,
+                            150, 150, 150, 150, 150, 1200};
+// Ritmo de "Ode a Alegria" (Beethoven, dominio publico): 12 semínimas, 1 pontuada, 1 colcheia, 1 minima
+const uint16_t PAT_ODE[] = {240, 60, 240, 60, 240, 60, 240, 60,
+                            240, 60, 240, 60, 240, 60, 240, 60,
+                            240, 60, 240, 60, 240, 60, 240, 60,
+                            390, 60, 90, 60, 540, 660};
+
+struct Padrao { const char* nome; const uint16_t* dados; uint8_t tam; };
+const Padrao PADROES[] = {
+  {"Classico",  PAT_CLASSICO,  sizeof(PAT_CLASSICO)  / sizeof(uint16_t)},
+  {"Rapido",    PAT_RAPIDO,    sizeof(PAT_RAPIDO)    / sizeof(uint16_t)},
+  {"Crescente", PAT_CRESCENTE, sizeof(PAT_CRESCENTE) / sizeof(uint16_t)},
+  {"SOS",       PAT_SOS,       sizeof(PAT_SOS)       / sizeof(uint16_t)},
+  {"Ode a Alegria (ritmo)", PAT_ODE, sizeof(PAT_ODE) / sizeof(uint16_t)}
+};
+const int NUM_PADROES = sizeof(PADROES) / sizeof(Padrao);
+
+int alarmeSom = 0;            // indice do padrao escolhido
+uint8_t padIdx = 0;
+unsigned long padProx = 0;
+
+void iniciarToque() {
+  tocando = true;
+  inicioToque = millis();
+  padIdx = 0;
+  padProx = millis() + PADROES[alarmeSom].dados[0];
+}
+
+void atualizarToque() {
+  const Padrao &p = PADROES[alarmeSom];
+  if (millis() >= padProx) {
+    padIdx = (padIdx + 1) % p.tam;
+    padProx = millis() + p.dados[padIdx];
+  }
+  digitalWrite(PIN_BUZZER, (padIdx % 2 == 0) ? HIGH : LOW);   // indice par = ligado
+}
+
+// ---------- RTC DS1302 ----------
+// Copia a hora do RTC para o relogio interno do ESP32
+void rtcParaSistema() {
+  RtcDateTime agora = Rtc.GetDateTime();
+  if (agora.Year() < 2024) {            // RTC sem hora valida
+    Serial.println("RTC sem hora valida (aguardando NTP).");
+    return;
+  }
+  struct tm t = {};
+  t.tm_year = agora.Year() - 1900;
+  t.tm_mon  = agora.Month() - 1;
+  t.tm_mday = agora.Day();
+  t.tm_hour = agora.Hour();
+  t.tm_min  = agora.Minute();
+  t.tm_sec  = agora.Second();
+  t.tm_isdst = 0;
+  struct timeval tv = { mktime(&t), 0 };
+  settimeofday(&tv, NULL);
+  Serial.println("Hora carregada do RTC.");
+}
+
+// Grava no RTC a hora que o NTP acabou de acertar
+void sistemaParaRtc() {
+  struct tm t;
+  if (!getLocalTime(&t, 50)) return;
+  Rtc.SetDateTime(RtcDateTime(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                              t.tm_hour, t.tm_min, t.tm_sec));
+  Serial.println("RTC atualizado pelo NTP.");
+}
+
+// Conecta numa rede Wi-Fi. Cada tentativa dura 500 ms.
+bool conectarWifi(const char* s, const char* p, int tentativas) {
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);   // necessario em varias placas Super Mini
+  WiFi.begin(s, p);
+  for (int i = 1; i <= tentativas && WiFi.status() != WL_CONNECTED; i++) {
+    delay(500);
+    Serial.printf("[%s] tentativa %d/%d - status: %d\n", s, i, tentativas, WiFi.status());
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+// Pede a hora ao NTP (precisa de internet) e, se conseguir, grava no RTC
+bool sincronizarNtp() {
+  configTzTime(TZ_BRASILIA, ntpServer);
+  for (int i = 0; i < 16; i++) {                       // espera ate ~8 s
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+      fonteNtp = true;
+      sistemaParaRtc();
+      return true;
+    }
+    delay(500);
+  }
+  return false;
+}
+
+// ---------- Utilidades ----------
+bool obterHora(struct tm &t) {
+  return getLocalTime(&t, 50);
+}
+
+void salvarAlarme() {
+  prefs.putInt("h", alarmeH);
+  prefs.putInt("m", alarmeM);
+  prefs.putBool("on", alarmeAtivo);
+  prefs.putInt("s", alarmeSom);
+}
+
+void lerDHT() {
+  if (millis() - ultimaLeituraDHT < 2000) return;  // DHT11: no maximo 1 leitura a cada ~2 s
+  ultimaLeituraDHT = millis();
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+  if (!isnan(t)) temperatura = t;
+  if (!isnan(h)) umidade = h;
+}
+
+// ---------- Alarme ----------
+void verificarAlarme(const struct tm &t) {
+  if (alarmeAtivo && !tocando &&
+      t.tm_hour == alarmeH && t.tm_min == alarmeM) {
+    int chave = t.tm_yday * 1440 + t.tm_hour * 60 + t.tm_min;
+    if (chave != ultimoDisparo) {
+      ultimoDisparo = chave;
+      iniciarToque();
+      Serial.println("ALARME!");
+    }
+  }
+
+  if (tocando) {
+    if (millis() - inicioToque > ALARM_MAX_MS) {
+      tocando = false;
+    } else {
+      atualizarToque();
+    }
+  }
+  if (!tocando) digitalWrite(PIN_BUZZER, LOW);
+}
+
+// ---------- Botao fisico (BOOT) ----------
+void verificarBotao() {
+  static unsigned long ultimoAperto = 0;
+  if (digitalRead(PIN_BOTAO) == LOW && millis() - ultimoAperto > 300) {  // 300 ms = anti-repique
+    ultimoAperto = millis();
+    if (tocando) {
+      tocando = false;
+      digitalWrite(PIN_BUZZER, LOW);
+      Serial.println("Alarme parado pelo botao.");
+    }
+  }
+}
+
+// ---------- Display ----------
+void atualizarDisplay(const struct tm &t, bool horaOk) {
+  char buf[20];
+  u8g2.clearBuffer();
+
+  u8g2.setFont(u8g2_font_7x13B_tf);
+  if (horaOk) snprintf(buf, sizeof(buf), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+  else snprintf(buf, sizeof(buf), "--:--:--");
+  u8g2.drawStr(0, 12, buf);
+
+  u8g2.setFont(u8g2_font_5x7_tf);
+  u8g2.drawStr(62, 8, fonteNtp ? "N" : "R");   // N = hora do NTP, R = hora do RTC
+
+  u8g2.setFont(u8g2_font_6x10_tf);
+  if (!isnan(temperatura)) snprintf(buf, sizeof(buf), "T:%.0fC H:%.0f%%", temperatura, umidade);
+  else snprintf(buf, sizeof(buf), "T:-- H:--");
+  u8g2.drawStr(0, 25, buf);
+
+  if (tocando) snprintf(buf, sizeof(buf), "** ALARME **");
+  else snprintf(buf, sizeof(buf), "Alm %02d:%02d %s", alarmeH, alarmeM, alarmeAtivo ? "ON" : "OFF");
+  u8g2.drawStr(0, 37, buf);
+
+  u8g2.sendBuffer();
+}
+
+void mensagemDisplay(const char* l1, const char* l2) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.drawStr(0, 12, l1);
+  u8g2.setFont(u8g2_font_5x7_tf);
+  u8g2.drawStr(0, 28, l2);
+  u8g2.sendBuffer();
+}
+
+// ---------- MQTT ----------
+// Topicos publicados (despertador/...): hora, temperatura, umidade, alarme, ativo,
+//   tocando, fonte_hora, wifi_rssi, status (online/offline via Last Will)
+// Topicos assinados (despertador/cmd/...): alarme ("HH:MM"), ativar ("1"/"0"),
+//   som ("0".."4"), parar, testar, hora ("AAAA-MM-DD HH:MM:SS")
+
+void publicar(const char* topico, const char* valor, bool retained = true) {
+  mqtt.publish(topico, valor, retained);   // retained = broker guarda o ultimo valor
+}
+
+void publicarEstado() {
+  if (!mqtt.connected()) return;
+  char buf[24];
+
+  struct tm t;
+  if (obterHora(t)) {
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+    publicar("despertador/hora", buf, false);   // hora nao e retida: valor antigo enganaria
+  }
+  if (!isnan(temperatura)) {
+    snprintf(buf, sizeof(buf), "%.0f", temperatura);
+    publicar("despertador/temperatura", buf);
+  }
+  if (!isnan(umidade)) {
+    snprintf(buf, sizeof(buf), "%.0f", umidade);
+    publicar("despertador/umidade", buf);
+  }
+  snprintf(buf, sizeof(buf), "%02d:%02d", alarmeH, alarmeM);
+  publicar("despertador/alarme", buf);
+  publicar("despertador/ativo", alarmeAtivo ? "1" : "0");
+  publicar("despertador/tocando", tocando ? "1" : "0");
+  publicar("despertador/fonte_hora", fonteNtp ? "NTP" : "RTC");
+  snprintf(buf, sizeof(buf), "%d", WiFi.RSSI());
+  publicar("despertador/wifi_rssi", buf);
+}
+
+void callbackMqtt(char* topico, byte* payload, unsigned int tam) {
+  char msg[40];
+  if (tam >= sizeof(msg)) tam = sizeof(msg) - 1;
+  memcpy(msg, payload, tam);
+  msg[tam] = 0;
+  String t = String(topico);
+  Serial.printf("MQTT <- %s : %s\n", topico, msg);
+
+  if (t == "despertador/cmd/alarme") {
+    int h, m;
+    if (sscanf(msg, "%d:%d", &h, &m) == 2 && h >= 0 && h < 24 && m >= 0 && m < 60) {
+      alarmeH = h;
+      alarmeM = m;
+      ultimoDisparo = -1;
+      salvarAlarme();
+    }
+  } else if (t == "despertador/cmd/ativar") {
+    alarmeAtivo = (msg[0] == '1');
+    ultimoDisparo = -1;
+    salvarAlarme();
+  } else if (t == "despertador/cmd/som") {
+    int s = atoi(msg);
+    if (s >= 0 && s < NUM_PADROES) {
+      alarmeSom = s;
+      salvarAlarme();
+    }
+  } else if (t == "despertador/cmd/parar") {
+    tocando = false;
+    digitalWrite(PIN_BUZZER, LOW);
+  } else if (t == "despertador/cmd/testar") {
+    iniciarToque();
+  } else if (t == "despertador/cmd/hora") {
+    // acerto manual do RTC, util em rede sem NTP e sem internet
+    int a, mo, d, h, mi, se;
+    if (sscanf(msg, "%d-%d-%d %d:%d:%d", &a, &mo, &d, &h, &mi, &se) == 6 && a >= 2024) {
+      Rtc.SetDateTime(RtcDateTime(a, mo, d, h, mi, se));
+      rtcParaSistema();
+    }
+  }
+  publicarEstado();
+}
+
+void conectarMqtt() {
+  if (mqtt.connected() || WiFi.status() != WL_CONNECTED) return;
+  if (tocando) return;                                   // nao atrapalha o alarme
+  if (millis() - ultimaTentativaMqtt < 5000) return;     // tenta a cada 5 s
+  ultimaTentativaMqtt = millis();
+
+  Serial.print("Conectando ao broker MQTT... ");
+  bool ok;
+  if (strlen(MQTT_USUARIO) > 0)
+    ok = mqtt.connect(MQTT_ID, MQTT_USUARIO, MQTT_SENHA, "despertador/status", 0, true, "offline");
+  else
+    ok = mqtt.connect(MQTT_ID, "despertador/status", 0, true, "offline");   // Last Will
+
+  if (ok) {
+    Serial.println("ok");
+    publicar("despertador/status", "online");
+    mqtt.subscribe("despertador/cmd/#");
+    publicarEstado();
+  } else {
+    Serial.printf("falhou, rc=%d\n", mqtt.state());
+  }
+}
+
+// ---------- Pagina Web ----------
+const char PAGINA[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Despertador ESP32</title>
+<style>
+  body { font-family: Arial, sans-serif; background:#1e2530; color:#e8e8e8; margin:0; padding:16px; }
+  .card { background:#2a3340; border-radius:14px; padding:18px; max-width:420px; margin:0 auto 14px; }
+  #hora { font-size:3rem; font-weight:700; }
+  #data { color:#9aa5b5; margin-bottom:10px; }
+  .linha { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid #3a4553; }
+  input[type=time] { font-size:1.4rem; padding:6px; border-radius:8px; border:none; }
+  button { font-size:1rem; padding:10px 14px; border:none; border-radius:8px; margin:6px 4px 0 0; cursor:pointer; }
+  .ok { background:#3d8bfd; color:#fff; } .stop { background:#e5484d; color:#fff; }
+  #estado { font-weight:700; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div id="hora">--:--:--</div>
+  <div id="data">carregando...</div>
+  <div class="linha"><span>Temperatura</span><b id="temp">--</b></div>
+  <div class="linha"><span>Umidade</span><b id="umid">--</b></div>
+  <div class="linha"><span>Alarme</span><span id="estado">--</span></div>
+  <div class="linha"><span>Fonte da hora</span><b id="fonte">--</b></div>
+</div>
+<div class="card">
+  <div>Definir alarme</div>
+  <input type="time" id="alm" value="07:00">
+  <label><input type="checkbox" id="on"> Ativado</label><br>
+  <p>Som:
+    <select id="som">
+      <option value="0">Clássico</option>
+      <option value="1">Rápido</option>
+      <option value="2">Crescente</option>
+      <option value="3">SOS</option>
+      <option value="4">Ode à Alegria (ritmo)</option>
+    </select>
+  </p>
+  <button class="ok" onclick="salvar()">Salvar</button>
+  <button class="ok" onclick="testar()">Testar som</button>
+  <button class="stop" onclick="parar()">Parar toque</button>
+</div>
+<script>
+let primeira = true;
+async function atualizar() {
+  try {
+    const r = await fetch('/data', {cache:'no-store'});
+    const d = await r.json();
+    document.getElementById('hora').textContent = d.hora;
+    document.getElementById('data').textContent = d.data;
+    document.getElementById('temp').textContent = d.temp + ' °C';
+    document.getElementById('umid').textContent = d.umid + ' %';
+    document.getElementById('fonte').textContent = d.fonte;
+    document.getElementById('estado').textContent =
+      d.tocando ? 'TOCANDO!' : (d.on ? 'Ativo as ' + d.alarme : 'Desligado');
+    if (primeira) {
+      document.getElementById('alm').value = d.alarme;
+      document.getElementById('on').checked = d.on;
+      document.getElementById('som').value = d.som;
+      primeira = false;
+    }
+  } catch (e) {
+    document.getElementById('hora').textContent = 'Erro';
+  }
+}
+async function salvar() {
+  const v = document.getElementById('alm').value;
+  const on = document.getElementById('on').checked ? 1 : 0;
+  const s = document.getElementById('som').value;
+  await fetch('/set?t=' + v + '&on=' + on + '&s=' + s);
+  atualizar();
+}
+async function testar() {
+  // salva o som escolhido e toca agora (use "Parar toque" ou o botao BOOT para parar)
+  await salvar();
+  await fetch('/test');
+}
+async function parar() { await fetch('/stop'); atualizar(); }
+atualizar();
+setInterval(atualizar, 1000);
+</script>
+</body>
+</html>
+)rawliteral";
+
+void handleRoot() {
+  server.send_P(200, "text/html", PAGINA);
+}
+
+void handleData() {
+  struct tm t;
+  char hora[12] = "--:--:--";
+  char data[16] = "sem hora";
+  if (obterHora(t)) {
+    snprintf(hora, sizeof(hora), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+    snprintf(data, sizeof(data), "%02d/%02d/%04d", t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
+  }
+  char json[260];
+  snprintf(json, sizeof(json),
+    "{\"hora\":\"%s\",\"data\":\"%s\",\"temp\":\"%s\",\"umid\":\"%s\","
+    "\"alarme\":\"%02d:%02d\",\"on\":%s,\"tocando\":%s,\"som\":%d,\"fonte\":\"%s\"}",
+    hora, data,
+    isnan(temperatura) ? "--" : String(temperatura, 0).c_str(),
+    isnan(umidade) ? "--" : String(umidade, 0).c_str(),
+    alarmeH, alarmeM,
+    alarmeAtivo ? "true" : "false",
+    tocando ? "true" : "false",
+    alarmeSom,
+    fonteNtp ? "NTP" : "RTC");
+  server.send(200, "application/json", json);
+}
+
+void handleSet() {
+  // /set?t=HH:MM&on=1
+  String tt = server.arg("t");
+  if (tt.length() == 5 && tt.charAt(2) == ':') {
+    int h = tt.substring(0, 2).toInt();
+    int m = tt.substring(3, 5).toInt();
+    if (h >= 0 && h < 24 && m >= 0 && m < 60) {
+      alarmeH = h;
+      alarmeM = m;
+    }
+  }
+  alarmeAtivo = (server.arg("on") == "1");
+  if (server.hasArg("s")) {
+    int s = server.arg("s").toInt();
+    if (s >= 0 && s < NUM_PADROES) alarmeSom = s;
+  }
+  ultimoDisparo = -1;
+  salvarAlarme();
+  publicarEstado();
+  server.send(200, "text/plain", "OK");
+}
+
+void handleTest() {
+  iniciarToque();   // toca o som escolhido agora
+  server.send(200, "text/plain", "OK");
+}
+
+void handleStop() {
+  tocando = false;
+  digitalWrite(PIN_BUZZER, LOW);
+  server.send(200, "text/plain", "OK");
+}
+
+// ---------- Setup / Loop ----------
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_BOTAO, INPUT_PULLUP);
+
+  u8g2.begin();
+  dht.begin();
+
+  prefs.begin("alarme", false);
+  alarmeH = prefs.getInt("h", 7);
+  alarmeM = prefs.getInt("m", 0);
+  alarmeAtivo = prefs.getBool("on", false);
+  alarmeSom = prefs.getInt("s", 0);
+  if (alarmeSom < 0 || alarmeSom >= NUM_PADROES) alarmeSom = 0;
+
+  // Fuso horario e RTC: a hora fica valida mesmo sem Wi-Fi
+  setenv("TZ", TZ_BRASILIA, 1);
+  tzset();
+  Rtc.Begin();
+  if (Rtc.GetIsWriteProtected()) Rtc.SetIsWriteProtected(false);
+  if (!Rtc.GetIsRunning()) Rtc.SetIsRunning(true);
+  rtcParaSistema();
+
+  // ETAPA 1: rede COM internet -> acerta a hora por NTP e grava no RTC
+  mensagemDisplay("Internet", "acertando hora");
+  if (conectarWifi(ssidNet, passNet, 16)) {            // ate ~8 s
+    Serial.println("Rede com internet conectada. Sincronizando NTP...");
+    if (sincronizarNtp()) mensagemDisplay("Hora OK", "NTP -> RTC");
+    else mensagemDisplay("NTP falhou", "usando RTC");
+  } else {
+    Serial.println("Rede com internet indisponivel. Usando a hora do RTC.");
+    mensagemDisplay("Sem internet", "usando RTC");
+  }
+  delay(1500);
+
+  // ETAPA 2: rede da TV Box (sem internet) -> MQTT e pagina Web
+  mensagemDisplay("Conectando", "TV Box...");
+  String ip = "(offline)";
+  if (conectarWifi(ssid, password, 20)) {              // ate ~10 s
+    ip = WiFi.localIP().toString();
+    Serial.println("TV Box conectada! IP: " + ip);
+    mensagemDisplay("IP:", ip.c_str());
+  } else {
+    Serial.println("Rede da TV Box indisponivel. Operando com o RTC.");
+    mensagemDisplay("Offline", "usando RTC");
+  }
+  delay(3000);   // tempo para ler a tela
+
+  WiFi.setAutoReconnect(true);   // continua tentando reconectar em segundo plano
+
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.on("/set", handleSet);
+  server.on("/stop", handleStop);
+  server.on("/test", handleTest);
+  mqtt.setServer(MQTT_BROKER, MQTT_PORTA);
+  mqtt.setBufferSize(512);
+  mqtt.setCallback(callbackMqtt);
+  server.begin();
+  Serial.println("Servidor Web iniciado. Acesse http://" + ip);
+}
+
+void loop() {
+  server.handleClient();
+  lerDHT();
+
+  // Reconecta o Wi-Fi se cair ou se a rede da TV Box so ficar disponivel depois
+  static unsigned long ultimoWifi = 0;
+  if (WiFi.status() != WL_CONNECTED && millis() - ultimoWifi > 15000) {
+    ultimoWifi = millis();
+    Serial.println("Wi-Fi fora do ar. Tentando reconectar...");
+    WiFi.disconnect();
+    WiFi.begin(ssid, password);
+  }
+
+  // MQTT: reconecta sem bloquear, trata mensagens e publica a cada 5 s
+  conectarMqtt();
+  mqtt.loop();
+  static bool tocandoAnt = false;
+  if (mqtt.connected() &&
+      (millis() - ultimaPublicacao >= 5000 || tocando != tocandoAnt)) {
+    ultimaPublicacao = millis();
+    tocandoAnt = tocando;
+    publicarEstado();
+  }
+  verificarBotao();
+
+  struct tm t;
+  bool horaOk = obterHora(t);
+
+  if (horaOk) verificarAlarme(t);
+
+  static unsigned long ultimoDisplay = 0;
+  if (millis() - ultimoDisplay >= 250) {
+    ultimoDisplay = millis();
+    atualizarDisplay(t, horaOk);
+  }
+}
