@@ -35,7 +35,7 @@ O objetivo é desenvolver um sistema embarcado capaz de realizar o controle de u
 
 ## Demonstração
 
-*Imagens da montagem e do funcionamento do projeto serão adicionadas aqui.*
+[Vídeo de resultados](https://youtube.com/shorts/UHBfjIvgUOw?feature=share)
 
 ## Objetivo acadêmico
 
