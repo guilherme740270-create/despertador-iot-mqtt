@@ -19,6 +19,8 @@ Utilizado para obter informações de temperatura e umidade do ambiente. Os dado
 - Sinal: GPIO 4
 - Alimentação: 3,3 V
 - GND: Terra
+
+
 ![Sensor DHT11](imagens/sensordht11.png)
 
 ### Módulo RTC DS1302
