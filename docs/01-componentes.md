@@ -35,6 +35,8 @@ O horário é sincronizado inicialmente por meio do protocolo NTP e armazenado n
 - VCC: 3,3 V
 - GND: Terra
 
+![rtc1302](imagens/rtc1302.png)
+
 ## 3. Dispositivo de sinalização
 
 ### Buzzer ativo
