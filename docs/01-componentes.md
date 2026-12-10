@@ -44,6 +44,8 @@ Utilizado para emitir os sinais sonoros do despertador. O sistema possui diferen
 - Positivo: GPIO 3
 - Negativo: GND
 
+![Buzzer](imagens/buzzer.png)
+
 ## 4. Interface de exibição e controle
 
 ### Display OLED integrado
