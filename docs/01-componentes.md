@@ -19,6 +19,7 @@ Utilizado para obter informações de temperatura e umidade do ambiente. Os dado
 - Sinal: GPIO 4
 - Alimentação: 3,3 V
 - GND: Terra
+![Sensor DHT11](imagens/sensordht11.png)
 
 ### Módulo RTC DS1302
 Responsável por manter o registro de data e hora, permitindo que o sistema continue utilizando um horário de referência mesmo quando não há conexão com a internet.
