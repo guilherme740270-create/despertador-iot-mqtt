@@ -33,8 +33,6 @@ O objetivo é desenvolver um sistema embarcado capaz de realizar o controle de u
 - Arduino IDE
 - C/C++
 - MQTT
-- Mosquitto
-- NTP
 
 ## Demonstração
 
