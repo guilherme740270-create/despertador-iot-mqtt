@@ -25,7 +25,6 @@ O objetivo é desenvolver um sistema embarcado capaz de realizar o controle de u
 | [Comunicação MQTT](docs/03-comunicacao-mqtt.md) | Arquitetura e tópicos MQTT |
 | [Funcionamento](docs/04-funcionamento.md) | Lógica e funcionamento do sistema |
 | [Instalação](docs/05-instalacao.md) | Bibliotecas e configurações |
-| [Melhorias futuras](docs/06-melhorias.md) | Evoluções para uma versão comercial |
 
 ## Tecnologias utilizadas
 
